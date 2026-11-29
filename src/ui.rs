@@ -272,10 +272,10 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let [status_line, keys_line] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
 
     let status = if let Some(err) = &app.error {
-        Line::from(Span::styled(format!(" ✗ {err}"), Style::new().red()))
+        Line::from(Span::styled(format!(" ✗ {}", one_line(err)), Style::new().red()))
     } else if let Some(w) = app.warnings.first() {
         let more = if app.warnings.len() > 1 { format!(" (+{} more)", app.warnings.len() - 1) } else { String::new() };
-        Line::from(Span::styled(format!(" ⚠ {w}{more}"), Style::new().yellow()))
+        Line::from(Span::styled(format!(" ⚠ {}{more}", one_line(w)), Style::new().yellow()))
     } else {
         Line::default()
     };
@@ -299,13 +299,25 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(keys, keys_line);
 
     let refresh = if app.loading {
-        format!("{} refreshing… ", spinner(app))
+        Line::from(format!("{} refreshing… ", spinner(app))).dark_gray()
+    } else if app.gave_up() {
+        Line::from(Span::styled("⛔ GitHub connection failed ", Style::new().red()))
     } else {
         let secs = app.next_refresh.saturating_duration_since(Instant::now()).as_secs();
         let updated = app.last_update.map(|t| t.format("%H:%M:%S").to_string()).unwrap_or_else(|| "never".into());
         // Pad to the interval's digit count so the right-aligned text doesn't shift as the countdown shrinks.
         let width = app.interval.as_secs().to_string().len();
-        format!("updated {updated} · next in {secs:>width$}s ")
+        let text = format!("updated {updated} · next in {secs:>width$}s ");
+        if app.gateway_failures > 0 {
+            Line::from(vec![Span::styled("⚠ ", Style::new().yellow()), Span::raw(text).dark_gray()])
+        } else {
+            Line::from(text).dark_gray()
+        }
     };
-    f.render_widget(Line::from(refresh).alignment(Alignment::Right).dark_gray(), keys_line);
+    f.render_widget(refresh.alignment(Alignment::Right), keys_line);
+}
+
+/// Collapses newlines, tabs and other control characters so text can't spill out of a one-line footer.
+fn one_line(s: &str) -> String {
+    s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }

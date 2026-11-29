@@ -6,26 +6,46 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 
-use crate::github::{Client, PullRequest, Snapshot};
+use crate::github::{Client, FetchError, PullRequest, Snapshot};
+
+/// Gateway errors (502/503/504) in a row after which auto-refresh stops until the user presses `r`.
+pub const MAX_GATEWAY_FAILURES: u32 = 3;
 
 pub enum Msg {
     Loading,
-    Loaded(Result<Snapshot, String>),
+    /// The fetch result, and how many fetches in a row have now failed with a gateway error.
+    Loaded(Result<Snapshot, FetchError>, u32),
 }
 
 /// Fetches immediately, then again every `interval` or whenever something is sent on `refresh_rx`.
+/// After `MAX_GATEWAY_FAILURES` gateway errors in a row it waits for a manual refresh only.
 /// Exits when the UI drops its end of either channel.
 pub fn spawn_worker(mut client: Client, interval: Duration, refresh_rx: Receiver<()>, tx: Sender<Msg>) {
-    thread::spawn(move || loop {
-        if tx.send(Msg::Loading).is_err() {
-            return;
-        }
-        if tx.send(Msg::Loaded(client.fetch())).is_err() {
-            return;
-        }
-        match refresh_rx.recv_timeout(interval) {
-            Ok(()) | Err(RecvTimeoutError::Timeout) => while refresh_rx.try_recv().is_ok() {},
-            Err(RecvTimeoutError::Disconnected) => return,
+    thread::spawn(move || {
+        let mut gateway_failures = 0;
+        loop {
+            if tx.send(Msg::Loading).is_err() {
+                return;
+            }
+            let result = client.fetch();
+            gateway_failures = if matches!(result, Err(FetchError::Gateway(_))) { gateway_failures + 1 } else { 0 };
+            let gave_up = gateway_failures >= MAX_GATEWAY_FAILURES;
+            if tx.send(Msg::Loaded(result, gateway_failures)).is_err() {
+                return;
+            }
+            let wait = if gave_up {
+                refresh_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                refresh_rx.recv_timeout(interval)
+            };
+            match wait {
+                Ok(()) | Err(RecvTimeoutError::Timeout) => while refresh_rx.try_recv().is_ok() {},
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            if gave_up {
+                // A manual refresh starts a fresh round of attempts.
+                gateway_failures = 0;
+            }
         }
     });
 }
@@ -38,6 +58,8 @@ pub struct App {
     pub loading: bool,
     pub loaded_once: bool,
     pub error: Option<String>,
+    /// Gateway errors in a row; retried quietly until `MAX_GATEWAY_FAILURES`.
+    pub gateway_failures: u32,
     pub warnings: Vec<String>,
     pub last_update: Option<DateTime<Local>>,
     pub next_refresh: Instant,
@@ -55,6 +77,7 @@ impl App {
             loading: true,
             loaded_once: false,
             error: None,
+            gateway_failures: 0,
             warnings: Vec::new(),
             last_update: None,
             next_refresh: Instant::now() + interval,
@@ -66,8 +89,9 @@ impl App {
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Loading => self.loading = true,
-            Msg::Loaded(result) => {
+            Msg::Loaded(result, gateway_failures) => {
                 self.loading = false;
+                self.gateway_failures = gateway_failures;
                 self.next_refresh = Instant::now() + self.interval;
                 match result {
                     Ok(snap) => {
@@ -84,11 +108,17 @@ impl App {
                         self.loaded_once = true;
                         self.error = None;
                     }
+                    // Gateway errors are retried quietly; the footer shows only an icon.
+                    Err(FetchError::Gateway(_)) => self.error = None,
                     // Keep showing the last good data alongside the error.
-                    Err(e) => self.error = Some(e),
+                    Err(e) => self.error = Some(e.to_string()),
                 }
             }
         }
+    }
+
+    pub fn gave_up(&self) -> bool {
+        self.gateway_failures >= MAX_GATEWAY_FAILURES
     }
 
     pub fn selected_pr(&self) -> Option<&PullRequest> {

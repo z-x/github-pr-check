@@ -14,6 +14,22 @@ const MAX_PAGES: usize = 5;
 const HISTORY_RUNS: usize = 5;
 const HISTORY_TTL: Duration = Duration::from_secs(30 * 60);
 
+/// Why a fetch failed. Gateway errors are GitHub timing out on its side, so they're worth retrying quietly.
+#[derive(Debug)]
+pub enum FetchError {
+    Gateway(u16),
+    Other(String),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FetchError::Gateway(code) => write!(f, "GitHub timed out (HTTP {code})"),
+            FetchError::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
 const QUERY: &str = r#"
 query($cursor: String) {
   viewer {
@@ -483,7 +499,7 @@ impl Client {
         }
     }
 
-    pub fn fetch(&mut self) -> Result<Snapshot, String> {
+    pub fn fetch(&mut self) -> Result<Snapshot, FetchError> {
         let mut login = String::new();
         let mut converted = Vec::new();
         let mut warnings = Vec::new();
@@ -494,7 +510,7 @@ impl Client {
             let resp: GqlResponse = self.send(self.agent.post(&format!("{API}/graphql")), Some(body))?;
             let errors: Vec<String> = resp.errors.unwrap_or_default().into_iter().map(|e| e.message).collect();
             let Some(data) = resp.data else {
-                return Err(if errors.is_empty() { "GitHub returned no data".into() } else { errors.join("; ") });
+                return Err(FetchError::Other(if errors.is_empty() { "GitHub returned no data".into() } else { errors.join("; ") }));
             };
             // Forbidden check runs are expected with fine-grained PATs and handled via the Actions API below.
             warnings.extend(errors.into_iter().filter(|e| !e.contains("not accessible by personal access token")));
@@ -539,7 +555,7 @@ impl Client {
     }
 
     /// Fetches GitHub Actions jobs for the PR's head commit as a stand-in for forbidden check runs.
-    fn actions_checks(&mut self, pr: &PullRequest) -> Result<Vec<Check>, String> {
+    fn actions_checks(&mut self, pr: &PullRequest) -> Result<Vec<Check>, FetchError> {
         if let Some(cached) = self.settled_cache.get(&pr.head_sha) {
             return Ok(cached.clone());
         }
@@ -568,7 +584,7 @@ impl Client {
     }
 
     /// Jobs of one workflow run; completed runs are cached since they never change.
-    fn run_jobs(&mut self, repo: &str, run_id: u64, completed: bool) -> Result<Vec<Check>, String> {
+    fn run_jobs(&mut self, repo: &str, run_id: u64, completed: bool) -> Result<Vec<Check>, FetchError> {
         if let Some(cached) = self.run_cache.get(&run_id) {
             return Ok(cached.clone());
         }
@@ -616,25 +632,35 @@ impl Client {
         typical
     }
 
-    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, FetchError> {
         let req = self.agent.get(&format!("{API}{path}")).set("Accept", "application/vnd.github+json");
         self.send(req, None)
     }
 
-    fn send<T: DeserializeOwned>(&self, req: ureq::Request, body: Option<serde_json::Value>) -> Result<T, String> {
+    fn send<T: DeserializeOwned>(&self, req: ureq::Request, body: Option<serde_json::Value>) -> Result<T, FetchError> {
         let req = req.set("Authorization", &format!("bearer {}", self.token));
         let result = match body {
             Some(body) => req.send_json(body),
             None => req.call(),
         };
         match result {
-            Ok(resp) => resp.into_json().map_err(|e| format!("invalid response from GitHub: {e}")),
-            Err(ureq::Error::Status(401, _)) => Err("401 Unauthorized: the PAT is invalid or expired".into()),
-            Err(ureq::Error::Status(code, resp)) => {
-                let text = resp.into_string().unwrap_or_default();
-                Err(format!("GitHub returned HTTP {code}: {}", text.chars().take(200).collect::<String>()))
+            Ok(resp) => resp.into_json().map_err(|e| FetchError::Other(format!("invalid response from GitHub: {e}"))),
+            Err(ureq::Error::Status(401, _)) => {
+                Err(FetchError::Other("401 Unauthorized: the PAT is invalid or expired".into()))
             }
-            Err(e) => Err(format!("network error: {e}")),
+            Err(ureq::Error::Status(code @ 502..=504, _)) => Err(FetchError::Gateway(code)),
+            Err(ureq::Error::Status(code, resp)) => {
+                // Only JSON error bodies are worth showing; anything else is an HTML page that would wreck the TUI.
+                let message = resp
+                    .into_json::<serde_json::Value>()
+                    .ok()
+                    .and_then(|v| v.get("message")?.as_str().map(str::to_owned));
+                Err(FetchError::Other(match message {
+                    Some(m) => format!("GitHub returned HTTP {code}: {m}"),
+                    None => format!("GitHub returned HTTP {code}"),
+                }))
+            }
+            Err(e) => Err(FetchError::Other(format!("network error: {e}"))),
         }
     }
 }
