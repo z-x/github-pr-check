@@ -258,3 +258,7 @@ GitHub's API rate limits are not a concern at the default interval: one GraphQL 
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Privacy
+
+github-pr-check runs locally, sends your token only to the GitHub API, and stores nothing on disk. See [PRIVACY.md](PRIVACY.md).
