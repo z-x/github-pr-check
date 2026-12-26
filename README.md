@@ -220,7 +220,7 @@ One-time setup:
    wingetcreate new https://github.com/z-x/github-pr-check/releases/download/v0.2.0/github-pr-check-v0.2.0-x86_64-pc-windows-msvc.zip
    ```
    Use `z-x.GitHubPRCheck` as the package identifier, and `github-pr-check` as the portable command alias. When it asks, let it submit the PR. Wait for it to be merged.
-3. **Create a classic token** with the `public_repo` scope (https://github.com/settings/tokens/new) and add it as a repository secret named `WINGET_TOKEN` (Settings → Secrets and variables → Actions).
+3. **Create a classic token** with the `public_repo` and `workflow` scopes (https://github.com/settings/tokens/new) and add it as a repository secret named `WINGET_TOKEN` (Settings → Secrets and variables → Actions). Without `workflow`, the job fails while syncing your fork whenever winget-pkgs has changed its own workflow files.
 
 Until the secret exists, the *Submit to winget* job is skipped.
 
