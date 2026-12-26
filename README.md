@@ -81,6 +81,11 @@ export GITHUB_PAT=ghp_yourTokenHere
 
 ### With a package manager
 
+**Windows ([winget](https://learn.microsoft.com/windows/package-manager/winget/)):**
+```powershell
+winget install z-x.GitHubPRCheck
+```
+
 **macOS / Linux ([Homebrew](https://brew.sh)):**
 ```sh
 brew install z-x/tap/github-pr-check
